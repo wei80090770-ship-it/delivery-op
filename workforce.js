@@ -62,7 +62,27 @@ function renderOrderSlots(){
  $('wfStatus').textContent='已選定 '+days+' 天、'+stores.length+' 家餐廳。';
  $('slotNote').textContent=(mode==='avg'?'每日平均 TC＝期間訂單數 ÷ 所選日期天數。':'顯示所選日期的訂單數合計。')+' 顏色越深代表單量越高；0 為已匯入且無訂單，— 為日期資料未完整。'+(missing?' 缺漏 '+missing.toLocaleString()+' 格。':'');
  $('slotExport').disabled=!rows.length;
- $('slotExport').onclick=()=>{const esc=v=>'"'+String(v??'—').replace(/"/g,'""')+'"';const raw=v=>v===null?'—':mode==='avg'?+v.toFixed(2):v;const csv='\ufeff'+[['餐廳','中心 / Group',...minutes.map(label),'合計'],...rows.map(r=>[r.name,r.group,...r.values.map(raw),raw(allSum(r.values))]),['範圍合計','',...totals.map(raw),raw(allSum(totals))]].map(r=>r.map(esc).join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='時段訂單統計_'+$('wfFrom').value+'_'+$('wfTo').value+'_'+(mode==='avg'?'平均':'合計')+'.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+ const scope={from:$('wfFrom').value,to:$('wfTo').value,center:$('center').selectedOptions[0]?.textContent||'全市場',group:$('group').selectedOptions[0]?.textContent||'全部 Group',restaurant:$('restaurant').selectedOptions[0]?.textContent||'全部餐廳',weekday:$('wfWeekdayText').textContent,excludeHoliday:$('wfHoliday').checked,start:label(minutes[0]),end:label(minutes[minutes.length-1]),dates:W.days.slice(),type:$('slotDelivery').selectedOptions[0]?.textContent||type,mode:mode==='avg'?'每日平均 TC':'期間合計 TC'};
+ $('slotExport').onclick=async()=>{
+  const btn=$('slotExport');if(btn.disabled||W.loading||activeTab()!=='orderSlots')return;
+  const handler=btn.onclick;btn.disabled=true;
+  try{
+   await ensureExcel();
+   const raw=v=>v===null?'—':v;
+   const heads=['餐廳','中心 / Group',...minutes.map(label),'合計'];
+   const data=[heads,...rows.map(r=>[r.name,r.group,...r.values.map(raw),raw(allSum(r.values))]),['範圍合計','',...totals.map(raw),raw(allSum(totals))]];
+   const ws=XLSX.utils.aoa_to_sheet(data);
+   ws['!cols']=[{wch:26},{wch:25},...minutes.map(()=>({wch:10})),{wch:12}];
+   ws['!autofilter']={ref:XLSX.utils.encode_range({s:{r:0,c:0},e:{r:rows.length,c:heads.length-1}})};
+   for(let r=1;r<data.length;r++)for(let c=2;c<heads.length;c++){
+    const cell=ws[XLSX.utils.encode_cell({r,c})];if(cell?.t==='n')cell.z=mode==='avg'?'#,##0.00':'#,##0';
+   }
+   const info=XLSX.utils.aoa_to_sheet([['分析條件','設定'],['開始日期',scope.from],['結束日期',scope.to],['中心',scope.center],['Group',scope.group],['餐廳',scope.restaurant],['星期篩選',scope.weekday],['排除已標記假日',scope.excludeHoliday?'是':'否'],['開始時段',scope.start],['結束時段',scope.end],['配送類型',scope.type],['顯示方式',scope.mode],['統計基準','原預計送達時間'],['有效篩選日期天數',scope.dates.length],['餐廳數',rows.length],['說明','每 15 分鐘，表頭為區間結束時間；— 為資料未完整，0 為無訂單。'],['平均計算','每日平均 TC＝期間訂單數 ÷ 所選日期天數'],[],['實際納入日期'],...scope.dates.map(d=>[d])]);
+   info['!cols']=[{wch:24},{wch:68}];
+   const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'時段訂單統計');XLSX.utils.book_append_sheet(wb,info,'分析條件');
+   XLSX.writeFile(wb,'時段訂單統計_'+scope.from+'_'+scope.to+'_'+(mode==='avg'?'平均':'合計')+'.xlsx');
+  }catch(e){err(e)}finally{if(!W.loading&&activeTab()==='orderSlots'&&btn.onclick===handler)btn.disabled=false;}
+ };
 }
 $('slotDelivery').addEventListener('change',renderOrderSlots);
 $('slotMode').addEventListener('change',renderOrderSlots);
