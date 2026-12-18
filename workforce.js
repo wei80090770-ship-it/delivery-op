@@ -67,22 +67,62 @@ function renderOrderSlots(){
   const btn=$('slotExport');if(btn.disabled||W.loading||activeTab()!=='orderSlots')return;
   const handler=btn.onclick;btn.disabled=true;
   try{
-   await ensureExcel();
-   const raw=v=>v===null?'—':v;
-   const heads=['餐廳','中心 / Group',...minutes.map(label),'合計'];
-   const data=[heads,...rows.map(r=>[r.name,r.group,...r.values.map(raw),raw(allSum(r.values))]),['範圍合計','',...totals.map(raw),raw(allSum(totals))]];
-   const ws=XLSX.utils.aoa_to_sheet(data);
-   ws['!cols']=[{wch:26},{wch:25},...minutes.map(()=>({wch:10})),{wch:12}];
-   ws['!autofilter']={ref:XLSX.utils.encode_range({s:{r:0,c:0},e:{r:rows.length,c:heads.length-1}})};
-   for(let r=1;r<data.length;r++)for(let c=2;c<heads.length;c++){
-    const cell=ws[XLSX.utils.encode_cell({r,c})];if(cell?.t==='n')cell.z=mode==='avg'?'#,##0.00':'#,##0';
-   }
-   const info=XLSX.utils.aoa_to_sheet([['分析條件','設定'],['開始日期',scope.from],['結束日期',scope.to],['中心',scope.center],['Group',scope.group],['餐廳',scope.restaurant],['星期篩選',scope.weekday],['排除已標記假日',scope.excludeHoliday?'是':'否'],['開始時段',scope.start],['結束時段',scope.end],['配送類型',scope.type],['顯示方式',scope.mode],['統計基準','原預計送達時間'],['有效篩選日期天數',scope.dates.length],['餐廳數',rows.length],['說明','每 15 分鐘，表頭為區間結束時間；— 為資料未完整，0 為無訂單。'],['平均計算','每日平均 TC＝期間訂單數 ÷ 所選日期天數'],[],['實際納入日期'],...scope.dates.map(d=>[d])]);
-   info['!cols']=[{wch:24},{wch:68}];
-   const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'時段訂單統計');XLSX.utils.book_append_sheet(wb,info,'分析條件');
-   XLSX.writeFile(wb,'時段訂單統計_'+scope.from+'_'+scope.to+'_'+(mode==='avg'?'平均':'合計')+'.xlsx');
+   const ExcelJS=await ensureStyledExcel();
+   const wb=buildOrderSlotWorkbook(ExcelJS,{rows,minutes,totals,scope,mode});
+   const bytes=await wb.xlsx.writeBuffer();
+   const url=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+   const a=document.createElement('a');a.href=url;a.download='時段訂單統計_'+scope.from+'_'+scope.to+'_'+(mode==='avg'?'平均':'合計')+'.xlsx';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
   }catch(e){err(e)}finally{if(!W.loading&&activeTab()==='orderSlots'&&btn.onclick===handler)btn.disabled=false;}
  };
 }
 $('slotDelivery').addEventListener('change',renderOrderSlots);
 $('slotMode').addEventListener('change',renderOrderSlots);
+
+let styledExcelPromise;
+function ensureStyledExcel(){
+ if(window.ExcelJS)return Promise.resolve(window.ExcelJS);
+ if(!styledExcelPromise)styledExcelPromise=new Promise((resolve,reject)=>{
+  const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';s.integrity='sha384-Pqp51FUN2/qzfxZxBCtF0stpc9ONI6MYZpVqmo8m20SoaQCzf+arZvACkLkirlPz';s.crossOrigin='anonymous';
+  s.onload=()=>window.ExcelJS?resolve(window.ExcelJS):reject(Error('Excel 匯出元件未正確載入'));
+  s.onerror=()=>{s.remove();reject(Error('Excel 匯出元件載入失敗，請確認網路連線後再試。'));};document.head.appendChild(s);
+ }).catch(e=>{styledExcelPromise=null;throw e;});
+ return styledExcelPromise;
+}
+function buildOrderSlotWorkbook(ExcelJS,{rows,minutes,totals,scope,mode}){
+ const wb=new ExcelJS.Workbook();
+ const ws=wb.addWorksheet('時段訂單統計',{views:[{state:'frozen',xSplit:3,ySplit:1,topLeftCell:'D2',activeCell:'D2',showGridLines:false,zoomScale:90}]});
+ const sum=vs=>vs.length&&vs.every(v=>v!==null)?vs.reduce((a,b)=>a+b,0):null;
+ const raw=v=>v===null?'—':v;
+ const headers=['餐廳','中心 / Group','合計',...minutes.map(label)];
+ ws.columns=[{width:23},{width:21},{width:10},...minutes.map(()=>({width:7.3}))];
+ ws.addRow(headers);
+ for(const r of rows)ws.addRow([r.name,r.group,raw(sum(r.values)),...r.values.map(raw)]);
+ ws.addRow(['範圍合計','',raw(sum(totals)),...totals.map(raw)]);
+ const max=rows.reduce((a,r)=>r.values.reduce((b,v)=>Math.max(b,Math.round(v||0)),a),1);
+ const fill=argb=>({type:'pattern',pattern:'solid',fgColor:{argb}});
+ const grid={style:'thin',color:{argb:'FFDCE3EC'}},divider={style:'medium',color:{argb:'FF91A6BF'}};
+ const palette=['FFE6EFFC','FFC9DEF7','FF9BBFEF','FF6098DC','FF275EAA'];
+ for(let i=1;i<=ws.rowCount;i++){
+  const row=ws.getRow(i),head=i===1,foot=i===ws.rowCount,groupStart=!head&&!foot&&i>2&&rows[i-2].group!==rows[i-3].group;
+  row.height=head?26:foot?24:19;
+  for(let c=1;c<=headers.length;c++){
+   const cell=row.getCell(c),time=c>=4,major=time&&minutes[c-4]%60===0,missing=cell.value==='—',v=typeof cell.value==='number'?cell.value:null;
+   let bg=i%2===0?'FFF8FAFC':'FFFFFFFF',fg='FF16243B';
+   if(head){bg='FF344862';fg='FFFFFFFF';}
+   else if(foot){bg='FFDCE8F6';fg='FF173A68';}
+   else if(missing){bg='FFF0F2F5';fg='FF8795A8';}
+   else if(c===3){bg='FFEBF2FA';fg='FF173A68';}
+   else if(time&&v!==null){if(Math.round(v)===0){fg='FF8290A1';}else{const k=Math.min(4,Math.max(0,Math.ceil(Math.round(v)/max*5)-1));bg=palette[k];if(k>=3)fg=k===4?'FFFFFFFF':'FF102D55';}}
+   cell.fill=fill(bg);
+   cell.font={name:'Microsoft JhengHei',size:10,bold:head||foot||c===3,color:{argb:fg}};
+   cell.alignment={vertical:'middle',horizontal:head||c>=3?'center':'left',wrapText:false,indent:!head&&c<=2?1:0};
+   cell.border={top:groupStart||foot?divider:grid,bottom:grid,left:major||c===3?divider:grid,right:grid};
+   if(v!==null)cell.numFmt='#,##0';
+  }
+ }
+ const info=wb.addWorksheet('分析條件',{views:[{state:'frozen',ySplit:1,showGridLines:false}]});
+ info.columns=[{width:24},{width:76}];
+ info.addRows([['分析條件','設定'],['開始日期',scope.from],['結束日期',scope.to],['中心',scope.center],['Group',scope.group],['餐廳',scope.restaurant],['星期篩選',scope.weekday],['排除已標記假日',scope.excludeHoliday?'是':'否'],['開始時段',scope.start],['結束時段',scope.end],['配送類型',scope.type],['顯示方式',scope.mode],['統計基準','原預計送達時間'],['有效篩選日期天數',scope.dates.length],['餐廳數',rows.length],['時段定義','每 15 分鐘，表頭為區間結束時間。'],['閱讀方式','藍色越深代表顯示單量越高；— 為資料未完整；0 為零或平均四捨五入後為零。'],['平均計算','每日平均 TC＝期間訂單數 ÷ 所選日期天數。整數顯示、原始平均值保留精度；合計依原始值計算。'],[],['實際納入日期'],...scope.dates.map(d=>[d])]);
+ info.eachRow((row,n)=>{row.height=n===17||n===18?36:21;for(let c=1;c<=2;c++){let cell=row.getCell(c);let header=n===1||n===20;cell.fill=fill(header?'FF344862':c===1?'FFEBF2FA':n%2===0?'FFF8FAFC':'FFFFFFFF');cell.font={name:'Microsoft JhengHei',size:10,bold:header||c===1,color:{argb:header?'FFFFFFFF':'FF16243B'}};cell.alignment={vertical:'middle',horizontal:'left',wrapText:true,indent:1};cell.border={top:grid,bottom:grid,left:grid,right:grid};}});
+ return wb;
+}
