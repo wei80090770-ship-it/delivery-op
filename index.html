@@ -54,6 +54,47 @@ const safe=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'
 const sel=(id,items,placeholder='全部')=>{let el=$(id),v=el.value;el.innerHTML=items.map(([k,t])=>`<option value="${safe(k)}">${safe(t)}</option>`).join('');if(items.some(x=>String(x[0])===v))el.value=v;};
 const err=e=>{console.error(e);alert(e?.message||String(e))};
 async function fetchAll(table,cols='*'){let out=[];for(let i=0;;i+=1000){let {data,error}=await sb.from(table).select(cols).range(i,i+999);if(error)throw error;out.push(...data);if(data.length<1000)break}return out}
+
+/* Only an exact DEKPI opener may deliver a one-time SSO ticket. */
+async function startWithDekpiSso(){
+ const url=new URL(location.href);
+ if(url.searchParams.get('sso')!=='dekpi'){await boot();return;}
+ const sourceOrigin='https://linweiyu812-alt.github.io';
+ const endpoint=SUPABASE_URL+'/functions/v1/dekpi-sso';
+ const openerWindow=window.opener;
+ const loginButton=$('loginBtn'),message=$('loginMsg');
+ url.searchParams.delete('sso');history.replaceState(null,'',url.pathname+url.search+url.hash);
+ loginButton.disabled=true;message.textContent='正在驗證 DEKPI 登入身分…';
+ const fail=(error)=>{message.textContent=error==='account_not_linked'||error==='profile_not_allowed'?'此 DEKPI 帳號尚未對應 TPLH 帳號，請使用原帳密登入。':'無法沿用 DEKPI 登入，請使用原帳密登入，或從 DEKPI 再次開啟。';loginButton.disabled=false;};
+ try{
+  if(!openerWindow)throw Error('no_opener');
+  const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16))).map(x=>x.toString(16).padStart(2,'0')).join('');
+  const grant=await new Promise((resolve,reject)=>{
+   const timer=setTimeout(()=>{window.removeEventListener('message',onGrant);reject(Error('timeout'));},20000);
+   function onGrant(ev){
+    if(ev.origin!==sourceOrigin||ev.source!==openerWindow||ev.data?.type!=='DEKPI_SSO_RESULT'||ev.data.nonce!==nonce)return;
+    clearTimeout(timer);window.removeEventListener('message',onGrant);resolve(ev.data);
+   }
+   window.addEventListener('message',onGrant);
+   openerWindow.postMessage({type:'TPLH_SSO_READY',nonce},sourceOrigin);
+  });
+  window.opener=null;
+  if(grant.error){fail(grant.error);return;}
+  if(typeof grant.ticket!=='string'||!(/^[a-f0-9]{64}$/).test(grant.ticket))throw Error('invalid_ticket');
+  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),12000);
+  let result;
+  try{
+   const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY},body:JSON.stringify({ticket:grant.ticket}),signal:ctrl.signal,cache:'no-store',credentials:'omit'});
+   result=await res.json();if(!res.ok){fail(result.error);return;}
+  }finally{clearTimeout(timer);}
+  if(typeof result.access_token!=='string'||typeof result.refresh_token!=='string'||typeof result.user_id!=='string')throw Error('invalid_response');
+  const {data,error}=await sb.auth.setSession({access_token:result.access_token,refresh_token:result.refresh_token});
+  if(error||data.user?.id!==result.user_id){if(!error)await sb.auth.signOut({scope:'local'});throw Error('invalid_session');}
+  message.textContent='';loginButton.disabled=false;await boot();
+ }catch{fail('temporarily_unavailable');}
+ finally{window.opener=null;loginButton.disabled=false;}
+}
+
 async function boot(){window.wfReset?.();let {data:{session}}=await sb.auth.getSession();if(!session){$('login').classList.remove('hidden');$('app').classList.add('hidden');$('identity').innerHTML='';return}let {data:p,error}=await sb.from('profiles').select('*').eq('user_id',session.user.id).eq('active',true).single();if(error||!p){await sb.auth.signOut();$('loginMsg').textContent='帳號沒有啟用的 profiles 權限';return}profile=p;$('login').classList.add('hidden');$('app').classList.remove('hidden');$('adminTab').classList.toggle('hidden',p.role!=='op_admin');$('identity').innerHTML=`${safe(p.display_name||session.user.email)} <button id="logout" style="margin-left:10px;background:#354762">登出</button>`;$('logout').onclick=async()=>{await sb.auth.signOut();boot()};await reloadMeta();initDates();window.wfReady?.()}
 async function reloadMeta(){try{[restaurants,groups,centers,special]=await Promise.all([fetchAll('restaurants','id,restaurant_code,restaurant_name,center_id,active'),fetchAll('tc_groups','restaurant_id,group_name,bi_restaurant_name'),fetchAll('centers','id,name'),fetchAll('special_days','event_date,event_key,event_name,center_id')]);}catch(e){err(e);return}let cs=profile.role==='op_admin'?[['','全市場'],...centers.slice().sort(centerSort).map(x=>[x.id,x.name])]:centers.filter(x=>x.id===profile.center_id).map(x=>[x.id,x.name]);sel('center',cs);if(profile.role!=='op_admin')$('center').disabled=true;updateFilters();initGroupNames();refreshHolidays()}
 const groupDefaults={"台北": {"A": "士林、北投", "B": "內湖", "C": "汐止、南港", "D": "中山、松山", "E": "信義、大安", "F": "新店、文山", "G": "承德、南昌", "H": "淡水"}, "新北": {"A": "板橋", "B": "土樹三鶯", "C": "中永和", "D": "三重", "E": "新五泰", "F": "新店文山", "G": "八里", "H": "基隆", "I": "宜蘭"}, "桃園": {"A": "新竹", "B": "竹北", "C": "竹東", "D": "中壢", "E": "桃園", "F": "楊梅", "G": "大園", "H": "大溪", "I": "林口", "J": "大竹"}, "台中": {"A": "五權", "B": "永福", "C": "文心", "D": "大里", "E": "沙鹿", "F": "頭份", "G": "南投", "H": "彰化中山", "I": "彰化員林"}, "台南": {"A": "台南", "B": "台南", "C": "新營", "D": "嘉義", "E": "善化、新市、麻豆、佳里", "F": "斗六", "G": "民雄、虎尾、北港、朴子"}, "高雄": {"A": "五甲一", "B": "大順二", "C": "高自由", "D": "楠梓、岡山", "E": "屏東", "F": "花蓮", "G": "潮州、東港", "H": "台東"}};
@@ -246,5 +287,5 @@ async function importMap(){
   status('Mapping 更新成功：'+JSON.stringify(data)+'\n下一步：匯入 BI。');await reloadMeta();
  }catch(e){status('Mapping 匯入失敗：'+e.message);console.error(e)}
 }
-$('meal').onchange=applyMeal;['timeFrom','timeTo'].forEach(id=>$(id).onchange=()=>{$('meal').value='custom';invalidateHalf()});['from','to','center','group','restaurant','basis'].forEach(id=>$(id).addEventListener('change',invalidateHalf));$('weekdayAll').onchange=()=>{document.querySelectorAll('.weekdayChoice').forEach(x=>x.checked=$('weekdayAll').checked);invalidateHalf()};document.querySelectorAll('.weekdayChoice').forEach(x=>x.onchange=()=>{$('weekdayAll').checked=[...document.querySelectorAll('.weekdayChoice')].every(y=>y.checked);invalidateHalf()});$('loginBtn').onclick=async()=>{let {error}=await sb.auth.signInWithPassword({email:$('email').value,password:$('password').value});if(error)$('loginMsg').textContent=error.message;else boot()};$('tabs').onclick=e=>{let b=e.target.closest('button[data-tab]');if(!b)return;document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('.view').forEach(x=>x.classList.toggle('hidden',x.id!==b.dataset.tab))};$('center').onchange=()=>{updateFilters();refreshHolidays()};$('group').onchange=()=>{updateFilters()};$('holidayYear').onchange=refreshHolidays;$('runWeek').onclick=runWeek;$('runHoliday').onclick=runHoliday;$('runHalf').onclick=runHalf;$('runCoverage').onclick=runCoverage;$('importBI').onclick=importBI;$('importMap').onclick=importMap;$('importStores').onclick=importStores;applyMeal();$('exportHalf').onclick=async()=>{if(!halfRows.length)return alert('請先查詢');try{await ensureExcel();let ws=XLSX.utils.aoa_to_sheet(halfRows),wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'餐廳30分鐘TC');XLSX.writeFile(wb,'TC_30分鐘.xlsx')}catch(e){err(e)}};boot();
+$('meal').onchange=applyMeal;['timeFrom','timeTo'].forEach(id=>$(id).onchange=()=>{$('meal').value='custom';invalidateHalf()});['from','to','center','group','restaurant','basis'].forEach(id=>$(id).addEventListener('change',invalidateHalf));$('weekdayAll').onchange=()=>{document.querySelectorAll('.weekdayChoice').forEach(x=>x.checked=$('weekdayAll').checked);invalidateHalf()};document.querySelectorAll('.weekdayChoice').forEach(x=>x.onchange=()=>{$('weekdayAll').checked=[...document.querySelectorAll('.weekdayChoice')].every(y=>y.checked);invalidateHalf()});$('loginBtn').onclick=async()=>{let {error}=await sb.auth.signInWithPassword({email:$('email').value,password:$('password').value});if(error)$('loginMsg').textContent=error.message;else boot()};$('tabs').onclick=e=>{let b=e.target.closest('button[data-tab]');if(!b)return;document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('.view').forEach(x=>x.classList.toggle('hidden',x.id!==b.dataset.tab))};$('center').onchange=()=>{updateFilters();refreshHolidays()};$('group').onchange=()=>{updateFilters()};$('holidayYear').onchange=refreshHolidays;$('runWeek').onclick=runWeek;$('runHoliday').onclick=runHoliday;$('runHalf').onclick=runHalf;$('runCoverage').onclick=runCoverage;$('importBI').onclick=importBI;$('importMap').onclick=importMap;$('importStores').onclick=importStores;applyMeal();$('exportHalf').onclick=async()=>{if(!halfRows.length)return alert('請先查詢');try{await ensureExcel();let ws=XLSX.utils.aoa_to_sheet(halfRows),wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'餐廳30分鐘TC');XLSX.writeFile(wb,'TC_30分鐘.xlsx')}catch(e){err(e)}};startWithDekpiSso();
 </script><script src="workforce.js?v=20261221-compact-d25"></script></body></html>
