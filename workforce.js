@@ -40,7 +40,60 @@ function parseLabor(a, centers){
  if(!map.size)throw Error('沒有工時');return {rows:[...map.values()].flat(),summary:[...summary.values()],hasPY:cols.some(c=>c.py)};
 }
 $('laborImport').onclick=async()=>{let writing=false;try{let result=parseLabor(await matrix($('laborFile').files[0]),centers);let lines=result.summary.map(x=>`${x.name} ${x.date}${x.py?' (PY)':''}：${x.hours.toFixed(2)} 小時`);$('laborStatus').textContent=lines.join('\n');if(!confirm(`共 ${result.summary.length} 中心日期；${result.hasPY?'PY依364天歸屬':'無PY欄位，不匯入去年工時'}。\n${lines.join('\n')}\n確認為完整匯出，空白及未列時段為零並覆蓋上述中心日期？`))return;writing=true;await saveRows('wf_labor',result.rows,'laborStatus');}catch(e){$('laborStatus').textContent=(writing?'未完成（可能部分寫入）：':'檢查未通過，未寫入：')+e.message;}};
-$('orderImport').onclick=async()=>{let writing=false;try{let file=$('orderFile').files[0],a=await readExcel(file),map=new Map(),fine=new Map(),seen=new Set(),unknown=0,skip=0,dates=new Set(),bad=new Set(),actual=new Map(),actualDates=new Set(),d25=new Map(),missingActual=0;const arrivalHeaders=['到達時間','實際送達時間','實際抵達時間','抵達時間','實際到達時間','實際送達','送達時間'];let arrivalHeader=arrivalHeaders.find(h=>a.some(r=>Object.prototype.hasOwnProperty.call(r,h)));if(!arrivalHeader)throw Error('找不到實際送達時間欄位，請確認 DMS 匯出表頭');for(let r of a){if(r['訂單']!=='已送達'){skip++;continue;}let id=String(r['reg order id']||''),code=id.split('-')[0],s=restaurants.find(x=>String(x.restaurant_code).toUpperCase()===code.toUpperCase())||restaurants.find(x=>norm(x.restaurant_name)===norm(r.ID));if(!s){bad.add(String(r.ID));continue;}let dt=datetime(r['原預計送達時間']);if(!dt||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(dt))throw Error('原預計送達時間錯誤');let d=dt.slice(0,10),m=Math.floor((+dt.slice(11,13)*60+ +dt.slice(14,16))/30)*30;dates.add(d);if(!id||seen.has(id))throw Error('訂單編號空白或重複：'+id);seen.add(id);let k=d+'|'+s.id;if(!map.has(k))map.set(k,slots.map(minute=>({date:d,restaurant_id:Number(s.id),minute,self_tc:0,third_tc:0})));let q=+dt.slice(11,13)*60+ +dt.slice(14,16), sec=Number(dt.slice(17,19)||0), bin=Math.ceil((q+sec/60)/15)*15; if(!fine.has(k))fine.set(k,Array.from({length:97},(_,i)=>({date:d,restaurant_id:Number(s.id),minute:i*15,self_tc:0,third_tc:0})));let v=String(r['自動/手動']??'').trim();if(!['自動','手動','第三方'].includes(v)){unknown++;continue;}let at=datetime(r[arrivalHeader]);let placed=datetime(r['落單時間']);if(placed&&/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(placed)){let pd=placed.slice(0,10),pm=Math.floor((+placed.slice(11,13)*60+ +placed.slice(14,16))/30)*30;let flag=String(r.D25??'').trim().toUpperCase(),hit=null;if(v==='第三方'){let elapsed=(Date.parse(String(at).replace(' ','T')+'+08:00')-Date.parse(placed.replace(' ','T')+'+08:00'))/60000;if(Number.isFinite(elapsed)&&elapsed>=0)hit=elapsed<=26;}else if(flag==='Y'||flag==='N')hit=flag==='Y';if(hit!==null){let dk=pd+'|'+s.id+'|'+pm,dv=d25.get(dk)||[0,0,0,0],i=v==='第三方'?2:0;dv[i]++;dv[i+1]+=Number(hit);d25.set(dk,dv);}}if(!at||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(at)){missingActual++;}else{let ad=at.slice(0,10),am=Math.floor((+at.slice(11,13)*60+ +at.slice(14,16))/30)*30;actualDates.add(ad);let ak=ad+'|'+s.id+'|'+am,av=actual.get(ak)||[0,0];if(v==='第三方')av[1]++;else if(['自動','手動'].includes(v))av[0]++;actual.set(ak,av);}if(v==='第三方')fine.get(k)[bin/15].third_tc++;else if(['自動','手動'].includes(v))fine.get(k)[bin/15].self_tc++;if(v==='第三方')map.get(k)[m/30].third_tc++;else if(['自動','手動'].includes(v))map.get(k)[m/30].self_tc++;else unknown++;}if(bad.size)throw Error('餐廳未對應：'+[...bad].join('、'));if(!dates.size)throw Error('沒有有效訂單');if(missingActual)throw Error('已辨識配送類型的訂單中，實際送達時間缺漏 '+missingActual+' 筆，請修正後再匯入');if([...actualDates].some(d=>!dates.has(d)))throw Error('實際送達跨出原預計日期範圍，請合併相鄰日期完整檔案後匯入');let full=confirm(`已送達 ${seen.size} 筆，配送類型未知 ${unknown} 筆將排除，其他狀態 ${skip} 筆。是否確認為全市場完整日期檔案？確認才補零並覆蓋所有啟用餐廳。`);if(!full)return;for(let d of dates)for(let s of restaurants.filter(x=>x.active!==false&&x.center_id)){let k=d+'|'+s.id;if(!map.has(k))map.set(k,slots.map(minute=>({date:d,restaurant_id:Number(s.id),minute,self_tc:0,third_tc:0})));}for(let [k,rows] of map)if(!fine.has(k))fine.set(k,Array.from({length:97},(_,i)=>({date:rows[0].date,restaurant_id:rows[0].restaurant_id,minute:i*15,self_tc:0,third_tc:0})));for(let rows of map.values())for(let row of rows){let av=actual.get(row.date+'|'+row.restaurant_id+'|'+row.minute)||[0,0];row.actual_self_tc=av[0];row.actual_third_tc=av[1];}if(a.some(r=>Object.prototype.hasOwnProperty.call(r,'D25'))){if([...d25.keys()].some(k=>!dates.has(k.split('|')[0])))throw Error('D25 落單日期跨出匯入範圍，請合併完整日期檔案');for(let rows of map.values())for(let row of rows){let dv=d25.get(row.date+'|'+row.restaurant_id+'|'+row.minute)||[0,0,0,0];[row.self_d25_tc,row.self_d25_hit,row.third_d25_tc,row.third_d25_hit]=dv;}}writing=true;await saveRows('wf_tc',[...map.values()].flat(),'orderStatus');await saveRows('wf_tc15',[...fine.values()].flat(),'orderStatus');$('orderStatus').textContent=`匯入完成：有效已送達 ${seen.size-unknown} 筆；未知配送類型排除 ${unknown} 筆；其他狀態略過 ${skip} 筆。`;}catch(e){$('orderStatus').textContent=(writing?'未完成（可能部分寫入）：':'檢查未通過，尚未寫入：')+e.message;}};
+function parseDmsOrders(a,stores){
+ const headers=['到達時間','實際送達時間','實際抵達時間','抵達時間','實際到達時間','實際送達','送達時間'];
+ const arrivalHeader=headers.find(h=>a.some(r=>Object.prototype.hasOwnProperty.call(r,h)));
+ if(!arrivalHeader)throw Error('找不到實際送達時間欄位，請確認 DMS 匯出表頭');
+ const hasD25=a.some(r=>Object.prototype.hasOwnProperty.call(r,'D25'));
+ const records=new Map(),dates=new Set(),bad=new Set();let unknown=0,skip=0,duplicate=0,crossActual=0,crossPlaced=0;
+ const parseTime=v=>{
+  const t=datetime(v);if(!t||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(t))return null;
+  const date=t.slice(0,10),h=Number(t.slice(11,13)),m=Number(t.slice(14,16)),s=Number(t.slice(17,19)||0);
+  if(h>23||m>59||s>59)return null;
+  const stamp=Date.parse(date+'T'+t.slice(11,16)+':'+String(s).padStart(2,'0')+'+08:00');
+  if(!Number.isFinite(stamp)||new Date(stamp+28800000).toISOString().slice(0,10)!==date)return null;
+  return {date,min:Math.floor((h*60+m)/30)*30,bin:Math.ceil((h*60+m+s/60)/15)*15,stamp};
+ };
+ for(let i=0;i<a.length;i++){
+  const r=a[i];if(r['訂單']!=='已送達'){skip++;continue;}
+  const id=String(r['reg order id']??'').trim(),code=id.split('-')[0];
+  if(!id)throw Error('第 '+(i+2)+' 列訂單編號空白');
+  const s=stores.find(x=>String(x.restaurant_code).toUpperCase()===code.toUpperCase())||stores.find(x=>norm(x.restaurant_name)===norm(r.ID));
+  if(!s){bad.add(String(r.ID));continue;}
+  const dt=parseTime(r['原預計送達時間']);if(!dt)throw Error('第 '+(i+2)+' 列原預計送達時間錯誤');
+  const v=String(r['自動/手動']??'').trim();dates.add(dt.date);
+  if(!['自動','手動','第三方'].includes(v)){unknown++;continue;}
+  const at=parseTime(r[arrivalHeader]);if(!at)throw Error('第 '+(i+2)+' 列實際送達時間缺漏或格式錯誤');
+  const placed=parseTime(r['落單時間']);let hit=null;
+  if(hasD25&&placed){const flag=String(r.D25??'').trim().toUpperCase();if(v==='第三方'){const elapsed=(at.stamp-placed.stamp)/60000;if(elapsed>=0)hit=elapsed<=26;}else if(flag==='Y'||flag==='N')hit=flag==='Y';}
+  const fact={order_id:id,source_day:dt.date,restaurant_id:Number(s.id),promised_min:dt.min,promised_15:dt.bin,actual_day:at.date,actual_min:at.min,is_third:v==='第三方',placed_day:placed?.date??null,placed_min:placed?.min??null,d25_hit:hit};
+  if(records.has(id)){if(JSON.stringify(records.get(id))!==JSON.stringify(fact))throw Error('訂單編號重複但統計內容不一致：'+id+'，請先核對');duplicate++;continue;}
+  records.set(id,fact);if(at.date!==dt.date)crossActual++;if(placed&&placed.date!==dt.date)crossPlaced++;
+ }
+ if(bad.size)throw Error('餐廳未對應：'+[...bad].join('、'));
+ if(!records.size)throw Error('沒有有效訂單');
+ const orders=[...records.values()],sourceDates=[...dates].sort(),validDates=new Set(orders.map(x=>x.source_day));
+ if(sourceDates.some(d=>!validDates.has(d)))throw Error('部分日期沒有已辨識配送類型的訂單，無法確認完整性');
+ return {orders,dates:sourceDates,hasD25,unknown,skip,duplicate,crossActual,crossPlaced};
+}
+$('orderImport').onclick=async()=>{
+ const button=$('orderImport');if(button.disabled)return;button.disabled=true;let writing=false;
+ try{
+  if(profile?.role!=='op_admin')throw Error('僅 OP 管理員可匯入');
+  const p=parseDmsOrders(await readExcel($('orderFile').files[0]),restaurants);
+  const summary='有效 '+p.orders.length+' 筆；重複已排除 '+p.duplicate+' 筆；跨日實際送達 '+p.crossActual+' 筆；落單跨日 '+p.crossPlaced+' 筆；未知配送類型 '+p.unknown+' 筆；其他狀態 '+p.skip+' 筆。';
+  $('orderStatus').textContent=summary;
+  if(!confirm(summary+'\n原預計日期：'+p.dates.join('、')+'\n確認為上述日期全市場完整檔案？僅覆蓋確認日期的預計 TC；實際送達及 D25 依各自日期計算。未有新版完整訂單索引的相鄰日期會暫存跨日訂單並保留原彙總，待該日完整檔案匯入後自動補計。若重傳舊日期，建議一併匯入有跨日往來的相鄰完整日期。'))return;
+  writing=true;$('orderStatus').textContent='訂單資料驗證完成，正在交易式匯入…';
+  const {data,error}=await sb.rpc('wf_import_dms_snapshot',{p_dates:p.dates,p_orders:p.orders,p_has_d25:p.hasD25});
+  if(error)throw error;
+  const pendingActual=data?.pending_actual||[],pendingD25=data?.pending_d25||[];
+  const pending=[pendingActual.length?'實際送達待補計日期：'+pendingActual.join('、'):'',p.hasD25&&pendingD25.length?'D25 待補計日期：'+pendingD25.join('、'):''].filter(Boolean);
+  $('orderStatus').textContent='匯入完成：'+summary+(pending.length?'\n提醒：'+pending.join('；')+'。已保存跨日訂單，未覆蓋這些日期既有彙總，待完整日期匯入後補計。':'');
+  cache.clear();queue();
+ }catch(e){$('orderStatus').textContent=(writing?'匯入未確認完成（交易失敗會整筆復原；可安全重傳）：':'檢查未通過，尚未寫入：')+e.message;}
+ finally{button.disabled=false;}
+};
 
 $('groupMetric').addEventListener('change',()=>{if(!W.loading&&activeTab()==='groupDemand')renderGroup()});$('groupNameCenter').onchange=editGroupNames;$('saveGroupNames').onclick=()=>{let c=cn(centerName($('groupNameCenter').value));for(let el of $('groupNameRows').querySelectorAll('input'))groupOverrides[c+'|'+el.dataset.group]=el.value.trim();try{localStorage.setItem('wf_group_names_v8',JSON.stringify(groupOverrides));updateFilters();alert('已儲存於此瀏覽器');}catch(e){alert('無法儲存：'+e.message)}};
 
