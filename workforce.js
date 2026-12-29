@@ -78,22 +78,55 @@ function parseDmsOrders(a,stores){
  return {orders,dates:sourceDates,hasD25,unknown,skip,duplicate,crossActual,crossPlaced};
 }
 $('orderImport').onclick=async()=>{
- const button=$('orderImport');if(button.disabled)return;button.disabled=true;let writing=false;
+ const button=$('orderImport'),status=$('orderStatus');
+ let progress=$('orderProgress');if(!progress){progress=document.createElement('progress');progress.id='orderProgress';progress.max=100;progress.style.width='100%';status.before(progress);status.style.whiteSpace='pre-wrap';}
+ if(button.disabled)return;button.disabled=true;
+ let p=null,staged=0,phase='validation',summary='';
+ const show=(msg,pct)=>{status.textContent=pct+'%｜'+msg;progress.hidden=false;progress.value=pct;};
+ const fmt=n=>Number(n).toLocaleString();
+ async function rpcRetry(name,args){
+  let last;
+  for(let i=0;i<2;i++){
+   try{const {data,error}=await sb.rpc(name,args);if(!error)return data;last=error;
+    if(error.code&&!['57014','PGRST003','PGRST000','PGRST001','PGRST002'].includes(error.code))throw Object.assign(Error(error.message),{permanent:true});
+   }catch(e){if(e.permanent)throw e;last=e;}
+   if(i===0)await new Promise(resolve=>setTimeout(resolve,1000));
+  }
+  throw Error(last?.message||'資料庫沒有回應');
+ }
  try{
   if(profile?.role!=='op_admin')throw Error('僅 OP 管理員可匯入');
-  const p=parseDmsOrders(await readExcel($('orderFile').files[0]),restaurants);
-  const summary='有效 '+p.orders.length+' 筆；重複已排除 '+p.duplicate+' 筆；跨日實際送達 '+p.crossActual+' 筆；落單跨日 '+p.crossPlaced+' 筆；未知配送類型 '+p.unknown+' 筆；其他狀態 '+p.skip+' 筆。';
-  $('orderStatus').textContent=summary;
-  if(!confirm(summary+'\n原預計日期：'+p.dates.join('、')+'\n確認為上述日期全市場完整檔案？僅覆蓋確認日期的預計 TC；實際送達及 D25 依各自日期計算。未有新版完整訂單索引的相鄰日期會暫存跨日訂單並保留原彙總，待該日完整檔案匯入後自動補計。若重傳舊日期，建議一併匯入有跨日往來的相鄰完整日期。'))return;
-  writing=true;$('orderStatus').textContent='訂單資料驗證完成，正在交易式匯入…';
-  const {data,error}=await sb.rpc('wf_import_dms_snapshot',{p_dates:p.dates,p_orders:p.orders,p_has_d25:p.hasD25});
-  if(error)throw error;
+  show('讀取與驗證 Excel…',0);
+  p=parseDmsOrders(await readExcel($('orderFile').files[0]),restaurants);
+  const expected=Object.fromEntries(p.dates.map(d=>[d,0]));
+  for(const o of p.orders)expected[o.source_day]++;
+  summary='有效 '+fmt(p.orders.length)+' 筆；檔內重複已排除 '+fmt(p.duplicate)+' 筆；跨日實際送達 '+fmt(p.crossActual)+' 筆；落單跨日 '+fmt(p.crossPlaced)+' 筆；未知配送類型 '+fmt(p.unknown)+' 筆；其他狀態 '+fmt(p.skip)+' 筆。';
+  const daily=p.dates.map(d=>d+'：'+fmt(expected[d])+' 筆').join('\n');
+  show(summary+'\n'+daily,0);
+  if(!confirm(summary+'\n原預計日期：\n'+daily+'\n確認為上述日期全市場完整檔案？分批暫存不會修改正式資料；全部通過後才會一次交易覆蓋確認日期，並依各自日期重算實際送達及 D25。未有新版完整訂單索引的相鄰日期仍會保留原彙總並待補計。')){show('已取消匯入，未寫入正式資料。',0);return;}
+  const job=crypto.randomUUID(),size=500,batches=Math.ceil(p.orders.length/size);
+  phase='staging';
+  for(let k=0;k<batches;k++){
+   const rows=p.orders.slice(k*size,(k+1)*size);
+   show('分批暫存 '+(k+1)+'/'+batches+'｜'+fmt(staged)+'/'+fmt(p.orders.length)+' 筆（正式入庫 0 筆）\n'+summary,Math.floor(90*staged/p.orders.length));
+   const n=await rpcRetry('wf_stage_dms_batch',{p_job:job,p_batch:k,p_orders:rows});
+   if(Number(n)!==rows.length)throw Error('第 '+(k+1)+' 批驗證筆數不符');
+   staged+=rows.length;
+   show('已暫存 '+fmt(staged)+'/'+fmt(p.orders.length)+' 筆｜'+(k+1)+'/'+batches+' 批（正式入庫 0 筆）\n'+summary,Math.floor(90*staged/p.orders.length));
+  }
+  phase='commit';
+  show('暫存完成 '+fmt(staged)+' 筆；正在正式入庫並核對訂單索引、30 分鐘 TC 與 15 分鐘 TC…\n'+summary,90);
+  const data=await rpcRetry('wf_commit_dms_batches',{p_job:job,p_dates:p.dates,p_expected:expected,p_batches:batches,p_total:p.orders.length,p_has_d25:p.hasD25});
+  if(Number(data?.orders)!==p.orders.length||p.dates.some(d=>['orders','tc30','tc15'].some(key=>Number(data?.verified?.[d]?.[key])!==expected[d])))throw Error('正式入庫回報驗證不符，請重新查核');
   const pendingActual=data?.pending_actual||[],pendingD25=data?.pending_d25||[];
   const pending=[pendingActual.length?'實際送達待補計日期：'+pendingActual.join('、'):'',p.hasD25&&pendingD25.length?'D25 待補計日期：'+pendingD25.join('、'):''].filter(Boolean);
-  $('orderStatus').textContent='匯入完成：'+summary+(pending.length?'\n提醒：'+pending.join('；')+'。已保存跨日訂單，未覆蓋這些日期既有彙總，待完整日期匯入後補計。':'');
+  show('匯入完成｜100% 已通過資料庫核對\n成功 '+fmt(data.orders)+' 筆（新增 '+fmt(data.new_orders)+'、既有訂單重算 '+fmt(data.existing_orders)+'）；失敗 0 筆；檔內重複略過 '+fmt(p.duplicate)+' 筆。\n'+summary+'\n'+daily+(pending.length?'\n提醒：'+pending.join('；')+'。保留這些日期既有彙總，待完整日期匯入後補計。':''),100);
   cache.clear();queue();
- }catch(e){$('orderStatus').textContent=(writing?'匯入未確認完成（交易失敗會整筆復原；可安全重傳）：':'檢查未通過，尚未寫入：')+e.message;}
- finally{button.disabled=false;}
+ }catch(e){
+  if(phase==='staging')show('暫存中斷，正式入庫 0 筆；已暫存 '+fmt(staged)+' 筆；失敗／未完成 '+fmt(p.orders.length)+' 筆。\n請重新上傳原完整 Excel，不會覆蓋歷史資料。\n'+e.message+'\n'+summary,Math.floor(90*staged/p.orders.length));
+  else if(phase==='commit')show('正式入庫未確認成功：已暫存 '+fmt(staged)+' 筆；已確認成功 0 筆；未確認 '+fmt(p.orders.length)+' 筆。\n若交易失敗，正式資料整筆回滾；若網路中斷，請安全重傳相同完整檔案核對。\n'+e.message+'\n'+summary,90);
+  else show('檢查未通過，尚未寫入：'+e.message,0);
+ }finally{button.disabled=false;}
 };
 
 $('groupMetric').addEventListener('change',()=>{if(!W.loading&&activeTab()==='groupDemand')renderGroup()});$('groupNameCenter').onchange=editGroupNames;$('saveGroupNames').onclick=()=>{let c=cn(centerName($('groupNameCenter').value));for(let el of $('groupNameRows').querySelectorAll('input'))groupOverrides[c+'|'+el.dataset.group]=el.value.trim();try{localStorage.setItem('wf_group_names_v8',JSON.stringify(groupOverrides));updateFilters();alert('已儲存於此瀏覽器');}catch(e){alert('無法儲存：'+e.message)}};
