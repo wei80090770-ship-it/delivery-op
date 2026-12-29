@@ -56,10 +56,39 @@ function planRow(d,c,h,t){if(!/^\d{4}-\d{2}-\d{2}$/.test(d)||!c||h==null||t==nul
 function stage(rows){if(!admin())throw Error('僅 OPS 可更新預估');if(saving)throw Error('正在儲存，請稍候');if(!rows.length)throw Error('未辨識到資料');const uniq=new Map();for(let r of rows){const k=key(r.date,r.center_id);if(uniq.has(k))throw Error('同日期中心重複：'+k);uniq.set(k,r)}if(!confirm('已辨識 '+rows.length+' 筆預估資料，加入待儲存清單？'))return;for(let [k,r] of uniq)draft.set(k,r);renderDraft();$w('weeklyAdminStatus').textContent='已加入 '+rows.length+' 筆；請核對下方資料後按「確認儲存預估」。';}
 $w('weeklyImport').onclick=async()=>{try{let f=$w('weeklyPlanFile').files[0];if(!f)throw Error('請選擇 Excel');await ensureExcel();let wb=XLSX.read(await f.arrayBuffer(),{type:'array',cellDates:true}),rows=[];let a=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,defval:'',raw:true});for(let i=0;i<a.length;i++){let r=a[i];if(!r.some(v=>String(v).trim()==='中心名稱'||String(v).trim()==='中心'))continue;let dc=[];for(let j=0;j<r.length;j++){let v=r[j],d=v instanceof Date?fmt(v):String(v).trim();if(/^\d{4}-\d{2}-\d{2}$/.test(d))dc.push([j,d]);}if(!dc.length)continue;for(let k=i+1;k<Math.min(i+15,a.length);k++){let rr=a[k],c=cs().find(c=>rr.slice(0,2).some(v=>cn(v)===cn(c.name)));if(!c)continue;for(let [j,d] of dc){let h=val(rr[j]),t=val(rr[j+1]);if(h==null&&t==null)continue;rows.push(planRow(d,c.id,h,t));}}}if(!rows.length){for(let r of a.slice(1)){let d=r[0] instanceof Date?fmt(r[0]):String(r[0]).trim(),c=cs().find(c=>cn(c.name)===cn(r[1]));if(c)rows.push(planRow(d,c.id,val(r[2]),val(r[3])));}}stage(rows)}catch(e){alert(e.message)}};
 $w('weeklyTemplate').onclick=async()=>{await ensureExcel();const a=[['日期','中心','預估工時','預估TC'],...dates(monday(today()),add(monday(today()),6)).flatMap(d=>cs().map(c=>[d,c.name,null,null]))];let wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(a),'預估匯入');XLSX.writeFile(wb,'預估工時TC匯入範本.xlsx')};
-function showImage(file){if(!file?.type.startsWith('image/'))return;if(!admin())return;if(imageUrl)URL.revokeObjectURL(imageUrl);imageUrl=URL.createObjectURL(file);$w('weeklyImagePreview').src=imageUrl;$w('weeklyImagePreview').hidden=false;$w('weeklyOcrRun').disabled=false;$w('weeklyOcrText').value='';}
+function parseWeeklyOcr(text){
+ const result={H:null,T:null,warnings:[]};
+ const labels={H:/^(?:預估|預測|預計|排班|計畫|計劃)(?:外送)?工時$/,T:/^(?:(?:總)?(?:外送)?(?:TC|單量|訂單)(?:預估|預測|預計)|(?:預估|預測|預計)(?:總)?(?:外送)?(?:TC|單量|訂單))$/i};
+ for(const raw of String(text).normalize('NFKC').split(/\r?\n/)){
+  const line=raw.trim(),m=line.match(/^([^\d]*)(.*)$/);if(!m)continue;
+  const label=m[1].replace(/[\s:：|｜]/g,'');
+  const k=Object.keys(labels).find(k=>labels[k].test(label));if(!k||result[k])continue;
+  const vals=(m[2].match(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/g)||[]).map(v=>Number(v.replace(/,/g,'')));
+  if(![7,8].includes(vals.length)){result.warnings.push(label+'：辨識到 '+vals.length+' 個數字，需手動核對');continue;}
+  const valid=vals.every(v=>Number.isFinite(v)&&v>=0&&(k==='H'||Number.isInteger(v)));
+  const total=vals.slice(0,7).reduce((a,b)=>a+b,0);
+  if(!valid||(vals.length===8&&Math.abs(total-vals[7])>(k==='H'?0.11:0))){result.warnings.push(label+'：每日加總與總計不符或格式錯誤，請手動核對');continue;}
+  result[k]=vals.slice(0,7);
+ }
+ return result;
+}
+function showImage(file){if(!file?.type.startsWith('image/'))return;if(!admin())return;if(imageUrl)URL.revokeObjectURL(imageUrl);imageUrl=URL.createObjectURL(file);$w('weeklyImagePreview').src=imageUrl;$w('weeklyImagePreview').hidden=false;$w('weeklyOcrRun').disabled=false;$w('weeklyOcrText').value='';$w('weeklyOcrH').value='';$w('weeklyOcrT').value='';$w('weeklyOcrStatus').textContent='已載入新截圖，請按辨識圖片。';}
 $w('weeklyImage').onchange=e=>showImage(e.target.files[0]);$w('weeklyPaste').addEventListener('paste',e=>{let item=[...e.clipboardData.items].find(i=>i.type.startsWith('image/'));if(item){e.preventDefault();showImage(item.getAsFile())}});
 function ocrLib(){if(window.Tesseract)return Promise.resolve();return ocrPromise??=new Promise((resolve,reject)=>{let s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';s.onload=resolve;s.onerror=()=>{ocrPromise=null;s.remove();reject(Error('圖片辨識元件無法載入，仍可手動填寫'));};document.head.appendChild(s)})}
-$w('weeklyOcrRun').onclick=async()=>{if(!imageUrl)return;let b=$w('weeklyOcrRun'),worker;b.disabled=true;try{await ocrLib();worker=await Tesseract.createWorker('chi_tra+eng',1,{logger:m=>{$w('weeklyOcrStatus').textContent=m.status+' '+Math.round((m.progress||0)*100)+'%'}});let r=await worker.recognize(imageUrl);$w('weeklyOcrText').value=r.data.text;for(let [id,pattern] of [['weeklyOcrH',/預估.*工時|排班.*工時/],['weeklyOcrT',/預估.*(?:TC|單量|訂單)/i]]){let line=r.data.text.split('\n').find(l=>pattern.test(l));if(line){let vals=line.replace(/,/g,'').match(/\d+(?:\.\d+)?/g)||[];if(vals.length===7||vals.length===8)$w(id).value=vals.slice(0,7).join(' ');}}$w('weeklyOcrStatus').textContent='辨識完成。請核對自動帶入或從辨識文字貼上週一至週日各7個數字，確認後加入預估。';}catch(e){$w('weeklyOcrStatus').textContent='辨識未完成：'+e.message+'。可直接依截圖填入。';}finally{if(worker)await worker.terminate();b.disabled=false;}};
-$w('weeklyOcrStage').onclick=()=>{try{let m=$w('weeklyOcrWeek').value,c=$w('weeklyOcrCenter').value;if(!m||monday(m)!==m)throw Error('請選擇該週星期一');let nums=id=>$w(id).value.trim().split(/[\s,，、;；]+/).map(Number);let h=nums('weeklyOcrH'),t=nums('weeklyOcrT');if(h.length!==7||t.length!==7)throw Error('工時及TC各需要7個數字，順序為星期一至日');stage(h.map((v,i)=>planRow(add(m,i),c,v,t[i])))}catch(e){alert(e.message)}};
+$w('weeklyOcrRun').onclick=async()=>{
+ if(!imageUrl)return;const current=imageUrl,b=$w('weeklyOcrRun'),stageButton=$w('weeklyOcrStage');let worker;
+ b.disabled=true;stageButton.disabled=true;$w('weeklyOcrH').value='';$w('weeklyOcrT').value='';
+ try{
+  await ocrLib();worker=await Tesseract.createWorker('chi_tra+eng',1,{logger:m=>{if(imageUrl===current)$w('weeklyOcrStatus').textContent=m.status+' '+Math.round((m.progress||0)*100)+'%'}});
+  let r=await worker.recognize(current);if(imageUrl!==current)return;
+  $w('weeklyOcrText').value=r.data.text;const p=parseWeeklyOcr(r.data.text);
+  if(p.H)$w('weeklyOcrH').value=p.H.join(' ');
+  if(p.T)$w('weeklyOcrT').value=p.T.join(' ');
+  const missing=[!p.H?'預估工時':'',!p.T?'預估TC':''].filter(Boolean);
+  $w('weeklyOcrStatus').textContent=missing.length?'未能可靠辨識 '+missing.join('、')+'，請依截圖手動輸入週一至週日各7個數字。'+(p.warnings.length?' '+p.warnings.join('；'):''):'已帶入7天預估工時及TC，請核對日期、中心及數字後按「確認加入預估」。';
+ }catch(e){if(imageUrl===current)$w('weeklyOcrStatus').textContent='辨識未完成：'+e.message+'。可直接依截圖填入。';}
+ finally{if(worker)await worker.terminate();b.disabled=!imageUrl;stageButton.disabled=false;}
+};
+$w('weeklyOcrStage').onclick=()=>{try{let m=$w('weeklyOcrWeek').value,c=$w('weeklyOcrCenter').value;if(!m||monday(m)!==m)throw Error('請選擇該週星期一');let nums=id=>{let raw=$w(id).value.normalize('NFKC').trim();if(!raw)return [];let parts=raw.split(/[\s、;；]+/);if(parts.length!==7)parts=raw.split(/[\s,，、;；]+/);if(parts.some(v=>!(/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/).test(v)))throw Error('請輸入有效數字，七天數值以空格分隔');return parts.map(v=>Number(v.replace(/,/g,'')));};let h=nums('weeklyOcrH'),t=nums('weeklyOcrT');if(h.length!==7||t.length!==7)throw Error('工時及TC各需要7個數字，順序為星期一至日');stage(h.map((v,i)=>planRow(add(m,i),c,v,t[i])))}catch(e){alert(e.message)}};
 const oldReset=window.wfReset,oldReady=window.wfReady;window.wfReset=()=>{oldReset?.();reset()};window.wfReady=()=>{oldReady?.();init();if(activeTab()==='weeklyTracking')load()};$w('tabs').addEventListener('click',e=>{const tab=e.target.closest('button[data-tab]')?.dataset.tab;if(tab==='weeklyTracking')load();else if(tab==='admin')init()});
 })();
