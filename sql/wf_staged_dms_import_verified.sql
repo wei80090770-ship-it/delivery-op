@@ -39,6 +39,7 @@ CREATE FUNCTION public.wf_commit_dms_batches(p_job uuid, p_dates date[], p_expec
  LANGUAGE plpgsql
  SET search_path TO ''
  SET statement_timeout TO '55s'
+ SET enable_nestloop TO 'off'
 AS $function$
 declare
   impacted_actual date[];
@@ -107,19 +108,19 @@ begin
   on conflict(date,restaurant_id,minute) do update set self_tc=excluded.self_tc,third_tc=excluded.third_tc where (wf_tc15.self_tc,wf_tc15.third_tc) is distinct from (excluded.self_tc,excluded.third_tc);
   -- Only recompute actual/D25 where a complete source snapshot exists. Never
   -- zero or add to an old aggregate whose individual orders are unknown.
-  with agg as (
+  with agg as materialized (
     select actual_day,restaurant_id,actual_min,count(*) filter(where not is_third)::int s,count(*) filter(where is_third)::int t from public.wf_import_order where actual_day=any(impacted_actual) group by 1,2,3
-  ), target as (
+  ), target as materialized (
     select w.date,w.restaurant_id,w.minute,coalesce(a.s,0) s,coalesce(a.t,0) t from public.wf_tc w join public.wf_import_source_day d on d.source_day=w.date left join agg a on a.actual_day=w.date and a.restaurant_id=w.restaurant_id and a.actual_min=w.minute where w.date=any(impacted_actual)
   )
-  update public.wf_tc w set actual_self_tc=t.s,actual_third_tc=t.t from target t where (w.date,w.restaurant_id,w.minute)=(t.date,t.restaurant_id,t.minute) and (w.actual_self_tc,w.actual_third_tc) is distinct from (t.s,t.t);
+  update public.wf_tc w set actual_self_tc=t.s,actual_third_tc=t.t from target t where w.date=any(impacted_actual) and (w.date,w.restaurant_id,w.minute)=(t.date,t.restaurant_id,t.minute) and (w.actual_self_tc,w.actual_third_tc) is distinct from (t.s,t.t);
   if p_has_d25 then
-    with agg as (
+    with agg as materialized (
       select placed_day,restaurant_id,placed_min,count(*) filter(where not is_third)::int s,count(*) filter(where not is_third and d25_hit)::int sh,count(*) filter(where is_third)::int t,count(*) filter(where is_third and d25_hit)::int th from public.wf_import_order where placed_day=any(impacted_d25) and d25_hit is not null group by 1,2,3
-    ), target as (
+    ), target as materialized (
       select w.date,w.restaurant_id,w.minute,coalesce(a.s,0) s,coalesce(a.sh,0) sh,coalesce(a.t,0) t,coalesce(a.th,0) th from public.wf_tc w join public.wf_import_source_day d on d.source_day=w.date and d.has_d25 left join agg a on a.placed_day=w.date and a.restaurant_id=w.restaurant_id and a.placed_min=w.minute where w.date=any(impacted_d25)
     )
-    update public.wf_tc w set self_d25_tc=t.s,self_d25_hit=t.sh,third_d25_tc=t.t,third_d25_hit=t.th from target t where (w.date,w.restaurant_id,w.minute)=(t.date,t.restaurant_id,t.minute) and (w.self_d25_tc,w.self_d25_hit,w.third_d25_tc,w.third_d25_hit) is distinct from (t.s,t.sh,t.t,t.th);
+    update public.wf_tc w set self_d25_tc=t.s,self_d25_hit=t.sh,third_d25_tc=t.t,third_d25_hit=t.th from target t where w.date=any(impacted_d25) and (w.date,w.restaurant_id,w.minute)=(t.date,t.restaurant_id,t.minute) and (w.self_d25_tc,w.self_d25_hit,w.third_d25_tc,w.third_d25_hit) is distinct from (t.s,t.sh,t.t,t.th);
   end if;
   select array(select distinct x from unnest(impacted_actual) x where not exists(select 1 from public.wf_import_source_day d where d.source_day=x) order by x) into pending_actual;
   select array(select distinct x from unnest(impacted_d25) x where not exists(select 1 from public.wf_import_source_day d where d.source_day=x and d.has_d25) order by x) into pending_d25;
